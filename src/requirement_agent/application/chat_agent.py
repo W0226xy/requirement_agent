@@ -117,28 +117,34 @@ class ChatAgentService:
                 fallback_messages, analysis_type="conversation_summary"
             ), summaries, _references(summaries)
 
+    #带工具调用的流式回答入口
     async def answer_stream(
-        self, user_message: str, *, history: list[dict[str, str]] | None = None,
-        on_delta: Callable[[str], Awaitable[None]],
-        on_tool: Callable[[str, str, str], Awaitable[None]],
-        additional_system_instruction: str = "",
+        self, user_message: str, *, history: list[dict[str, str]] | None = None,#当前用户信息、最近会话信息
+        on_delta: Callable[[str], Awaitable[None]],#流式文本回调函数。模型每生成一小段答案，就调用一次：
+        on_tool: Callable[[str, str, str], Awaitable[None]],#工具状态回调。用于前端显示：正在查询相关资料，查询完成等
+        additional_system_instruction: str = "",#额外的系统指令，通常是当前 Skill 的 output_constraints
     ) -> tuple[str, list[dict[str, object]], list[dict[str, object]]]:
         """Tool loop with true provider streaming only for the final visible turn."""
+        #先检查模型是否支持流式工具调用
         if not hasattr(self._chat_model, "stream_with_tools"):
             logger.info("chat_stream_degraded provider=%s", self._chat_model.model_name)
             return await self.answer(user_message, history=history)
+        #构造第一轮上下文：：Skill 规则 + 工具规划限制
         messages: list[dict[str, object]] = [{"role": "system", "content":
             f"{self._skill.system_prompt}\n{self._skill.output_constraints}\n"
             f"{additional_system_instruction}\n"
             "当前阶段只决定是否调用工具；如无需工具，不要回答用户问题。\n"
             f"当前会话 conversation_key：{self._conversation_key}"}]
+        #把历史消息和用户消息加入上下文
         messages.extend({"role": item["role"], "content": item["content"]} for item in history or [])
         messages.append({"role": "user", "content": user_message})
         summaries: list[dict[str, object]] = []
+        #工具调用循环，最多三轮
         for _ in range(MAX_TOOL_ROUNDS):
             # Planning is deliberately non-streaming: its text and JSON are never
             # user-visible. Once evidence is ready, the separate final turn below
             # streams immediately without exposing tools.
+            #每轮先让模型决定是否调用工具：
             response = await self._chat_model.complete_with_tools(
                 messages, tools=openai_tools(self._skill.allowed_tools)
             )

@@ -25,7 +25,7 @@ class TavilyMCPError(RuntimeError):
         self.status_code = status_code
         self.response_body = response_body
 
-
+#项目这一侧的 Tavily MCP 客户端
 class TavilyMCPClient:
     def __init__(self, settings: Settings) -> None:
         self._enabled = settings.tavily_mcp_enabled#是否启用 Tavily MCP
@@ -37,8 +37,8 @@ class TavilyMCPClient:
         if not self._enabled or not self._api_key:#如果未启用 Tavily MCP 或未配置 API Key，则抛出错误
             raise TavilyMCPError("Tavily MCP is not configured", stage="configuration")
         try:
-            from mcp import ClientSession  # type: ignore[import-not-found]
-            from mcp.client.streamable_http import (  # type: ignore[import-not-found]
+            from mcp import ClientSession  # 在通道之上创建 MCP 会话，负责初始化、列工具、调用工具。
+            from mcp.client.streamable_http import (  # 通过 HTTP 建立 MCP 通道；
                 streamablehttp_client,
             )
         except ImportError as exc:

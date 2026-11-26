@@ -34,22 +34,22 @@ class RawSourceInput(BaseModel):
 class WebFormConnectorRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    external_event_id: str
-    submitter_id: str
-    submitter_name: str
-    raw_text: str
-    raw_metadata: dict[str, object] = Field(default_factory=dict)
-    received_at: datetime
+    external_event_id: str#本次提交的唯一事件 ID，用于幂等控制
+    submitter_id: str#提交人 ID
+    submitter_name: str#提交人姓名
+    raw_text: str#网页表单提交的原始文本需求
+    raw_metadata: dict[str, object] = Field(default_factory=dict)#网页表单提交的原始元数据，通常是 JSON 字符串
+    received_at: datetime#接收时间
 
 
 class FileConnectorRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    external_event_id: str
-    submitter_id: str
-    submitter_name: str
-    raw_text: str = ""
-    raw_metadata: dict[str, object] = Field(default_factory=dict)
-    received_at: datetime
+    external_event_id: str#本次提交的唯一事件 ID，用于幂等控制
+    submitter_id: str#提交人 ID
+    submitter_name: str#提交人姓名
+    raw_text: str = ""#文件提交的原始文本需求
+    raw_metadata: dict[str, object] = Field(default_factory=dict)#文件提交的原始元数据，通常是 JSON 字符串
+    received_at: datetime#接收时间
     attachment: AttachmentInput
 

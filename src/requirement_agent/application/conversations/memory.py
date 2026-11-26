@@ -15,7 +15,7 @@ from requirement_agent.infrastructure.database.models import (
 )
 from requirement_agent.shared.enums import AnalysisType
 
-
+#摘要的固定结构
 SUMMARY_SECTIONS = (
     "已确认需求",
     "待确认问题",
@@ -33,7 +33,7 @@ SUMMARY_ITEM_LIMITS = {
     "已失效或被替代信息": 8,
 }
 
-
+#判断是否需要压缩
 async def should_compact_conversation(
     session: AsyncSession, source_record_id: int, *, window_size: int,
     message_threshold: int, char_threshold: int,
@@ -46,6 +46,7 @@ async def should_compact_conversation(
     if row is None:
         return None
     message, conversation = row
+    #保留最近窗口的消息不压缩
     old_end = message.sequence_number - window_size
     if old_end <= conversation.memory_covered_sequence:
         return None
@@ -59,11 +60,12 @@ async def should_compact_conversation(
     )
     total = await session.scalar(select(func.count(ConversationMessage.id)).where(
         ConversationMessage.conversation_id == conversation.id))
+    #如果消息总数或字符总数超过阈值，就返回会话 key，表示需要压缩。
     if (total or 0) >= message_threshold or (chars or 0) >= char_threshold:
         return conversation.conversation_key
     return None
 
-
+#真正生成摘要
 async def compact_conversation(
     conversation_key: str, session_factory: async_sessionmaker[AsyncSession],
     chat_model: ChatModel, *, window_size: int, summary_limit: int,
@@ -79,7 +81,9 @@ async def compact_conversation(
         ))).scalar_one_or_none()
         if conversation is None:
             return False
+        #读取会话并记录版本号
         revision = conversation.memory_revision
+        #计算当前会话中消息的最大序号，并确定需要压缩的消息范围
         max_sequence = await session.scalar(
             select(func.max(ConversationMessage.sequence_number)).where(
                 ConversationMessage.conversation_id == conversation.id
@@ -88,6 +92,7 @@ async def compact_conversation(
         old_end = (max_sequence or 0) - window_size
         if old_end <= conversation.memory_covered_sequence:
             return False
+        #读取需要压缩的消息，并获取它们的原始需求、分析结果和审核状态
         messages = list((await session.execute(
             select(ConversationMessage).options(selectinload(ConversationMessage.source_record))
             .where(ConversationMessage.conversation_id == conversation.id,
@@ -112,6 +117,7 @@ async def compact_conversation(
         review_by_source: dict[int, str] = {}
         for item in reviews:
             review_by_source.setdefault(item.source_record_id, item.review_status.value)
+        #将消息、分析结果和审核状态拼成摘要输入，并调用 LLM 生成新的摘要
         facts = [{
             "SourceRecord ID": item.source_record_id,
             "消息序号": item.sequence_number,
@@ -128,6 +134,7 @@ async def compact_conversation(
             ),
             "审核状态": review_by_source.get(item.source_record_id),
         } for item in messages]
+        #将旧的摘要、当前新增的事实、摘要字符上限和本轮覆盖的消息序号拼成输入，传给 LLM 生成新的摘要
         summary_input = json.dumps(
             {
                 "旧状态摘要": conversation.summary,
@@ -140,6 +147,7 @@ async def compact_conversation(
             },
             ensure_ascii=False,
         )
+        #调用 LLM 生成新的摘要，并将其压缩到字符上限内
         generated_summary = (
             await chat_model.complete(
                 [
@@ -149,13 +157,14 @@ async def compact_conversation(
                 analysis_type="conversation_summary",
             )
         )
+        #二次校验摘要格式和长度
         new_summary = _fit_summary_to_limit(generated_summary, summary_limit)
         if not new_summary:
             return False
         result = await session.execute(update(RequirementConversation).where(
             RequirementConversation.id == conversation.id,
             RequirementConversation.memory_revision == revision,
-        ).values(summary=new_summary, memory_covered_sequence=old_end,
+        ).values(summary=new_summary, memory_covered_sequence=old_end,#成功后推进覆盖边界
                  memory_revision=revision + 1))
         if result.rowcount != 1:
             await session.rollback()

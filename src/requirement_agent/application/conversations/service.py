@@ -30,12 +30,13 @@ from requirement_agent.shared.errors import (
     UnsupportedFileError,
 )
 
+#负责管理一整个会话的生命周期，包括创建会话、保存需求消息、保存普通聊天消息、读取短期上下文、删除/重命名会话，以及保证重复提交和并发情况下的数据正确性。
 
 class ConversationService:
     def __init__(
         self,
-        session: AsyncSession,
-        ingestion_service: IngestionService,
+        session: AsyncSession,#：操作 PostgreSQL 的异步数据库对象
+        ingestion_service: IngestionService,#负责把用户的需求文本、文件、图片等输入变成统一的 SourceRecord，并进入后续解析、OCR、需求提取、RAG 检索等流程
     ) -> None:
         self._session = session
         self._ingestion = ingestion_service
@@ -45,20 +46,20 @@ class ConversationService:
         *,
         owner_id: str,
         title: str | None,
-    ) -> RequirementConversation:
+    ) -> RequirementConversation:#创建一条 RequirementConversation 记录，会是生成类似CONV-6A7F的会话唯一标识
         custom_title = title.strip() if title else ""
         conversation = RequirementConversation(
-            conversation_key=f"CONV-{uuid4().hex[:24].upper()}",
-            owner_id=owner_id,
-            title=custom_title or "New conversation",
-            title_is_custom=bool(custom_title),
+            conversation_key=f"CONV-{uuid4().hex[:24].upper()}",#会话唯一标识，类似 CONV-6A7F
+            owner_id=owner_id,#会话的拥有者 ID，通常是用户 ID
+            title=custom_title or "New conversation",#如果没有自定义标题，就用默认标题
+            title_is_custom=bool(custom_title),#标记标题是否为自定义
         )
         self._session.add(conversation)
-        await self._session.commit()
-        await self._session.refresh(conversation)
+        await self._session.commit()#真正写入数据库；
+        await self._session.refresh(conversation)#刷新对象，使其包含数据库生成的默认值和主键
         return conversation
 
-    async def get(
+    async def get(#获取会话：`get` 方法根据会话唯一标识和拥有者 ID 查询数据库，如果找不到就抛出 ConversationNotFoundError 异常。
         self,
         conversation_key: str,
         owner_id: str,
@@ -79,7 +80,7 @@ class ConversationService:
             )
         return conversation
 
-    async def rename(
+    async def rename(#重命名会话：`rename` 方法根据会话唯一标识和拥有者 ID 查询数据库，如果找不到就抛出 ConversationNotFoundError 异常。然后更新标题和更新时间，并提交事务。
         self,
         conversation_key: str,
         owner_id: str,
@@ -93,14 +94,14 @@ class ConversationService:
         await self._session.refresh(conversation)
         return conversation
 
-    async def delete(self, conversation_key: str, owner_id: str) -> None:
+    async def delete(self, conversation_key: str, owner_id: str) -> None:#删除会话：`delete` 方法根据会话唯一标识和拥有者 ID 查询数据库，如果找不到就抛出 ConversationNotFoundError 异常。然后设置删除时间和更新时间，并提交事务。
         conversation = await self.get(conversation_key, owner_id, for_update=True)
         now = datetime.now(UTC)
         conversation.deleted_at = now
         conversation.updated_at = now
         await self._session.commit()
 
-    async def clear_model_context(
+    async def clear_model_context(#清除会话的模型上下文：`clear_model_context` 方法根据会话唯一标识和拥有者 ID 查询数据库，如果找不到就抛出 ConversationNotFoundError 异常。然后将摘要清空，业务上下文清空，覆盖的消息序号更新为最后一条消息的序号，内存版本号加一，并提交事务。
         self, conversation_key: str, owner_id: str
     ) -> RequirementConversation:
         """Forget prompt memory without deleting auditable business records."""
@@ -119,7 +120,7 @@ class ConversationService:
         await self._session.refresh(conversation)
         return conversation
 
-    async def add_message(
+    async def add_message(#提交需求消息：`add_message` 方法根据会话唯一标识和拥有者 ID 查询数据库，如果找不到就抛出 ConversationNotFoundError 异常。然后根据是否有附件，创建不同的请求对象，并调用 IngestionService 进行处理。最后将消息与源记录关联，并返回消息和处理结果。
         self,
         *,
         conversation_key: str,
@@ -136,7 +137,7 @@ class ConversationService:
         }
         external_event_id = self._external_event_id(owner_id, idempotency_key)
         received_at = datetime.now(UTC)
-        if attachment is None:
+        if attachment is None:#如果没有附件，就创建 WebFormConnectorRequest 对象，并调用 IngestionService 进行处理。
             web_request = WebFormConnectorRequest(
                 external_event_id=external_event_id,
                 submitter_id=owner_id,
@@ -150,7 +151,7 @@ class ConversationService:
                 web_request,
                 dispatch=False,
             )
-        else:
+        else:#如果有附件，就创建 FileConnectorRequest 对象，并调用 IngestionService 进行处理。
             file_request = FileConnectorRequest(
                 external_event_id=external_event_id,
                 submitter_id=owner_id,
@@ -165,7 +166,7 @@ class ConversationService:
                 file_request,
                 dispatch=False,
             )
-
+        #来源记录关联到会话
         message = await self._associate_source(
             conversation_key=conversation_key,
             owner_id=owner_id,
@@ -175,6 +176,8 @@ class ConversationService:
         self._ingestion.dispatch(result.source)
         return message, result
 
+    #存“普通聊天消息”：`add_chat_message`这是普通问答使用的路径，例如：PostgreSQL 的 GIN 索引是什么？
+    #它不会创建 SourceRecord，也不会进入需求提取和审核流程。
     async def add_chat_message(
         self, *, conversation_key: str, owner_id: str, role: str, content: str,
         tool_calls: list[dict[str, object]] | None = None,
@@ -202,7 +205,8 @@ class ConversationService:
         await self._session.commit()
         await self._session.refresh(message)
         return message
-
+    
+    #获取短期聊天上下文
     async def recent_chat_context(
         self,
         *,
@@ -239,7 +243,7 @@ class ConversationService:
             for message in reversed(messages)
             if message.role in {"user", "assistant"}
         ]
-
+    #查询一条具体消息，这里会限制消息必须属于指定会话和拥有者，否则抛出 ConversationNotFoundError 异常。
     async def load_message(
         self,
         conversation_key: str,
@@ -260,7 +264,7 @@ class ConversationService:
         if message is None:
             raise ConversationNotFoundError(f"message {message_key} was not found")
         return message
-
+#需求消息与会话关联
     async def _associate_source(
         self,
         *,
@@ -329,22 +333,25 @@ class ConversationService:
             )
         ).scalar_one_or_none()
 
+    #幂等请求标识
     @staticmethod
     def _external_event_id(owner_id: str, idempotency_key: str) -> str:
         digest = hashlib.sha256(f"{owner_id}\0{idempotency_key}".encode()).hexdigest()
         return f"conversation-{digest}"
 
+    
     @staticmethod
     def _derived_title(value: str) -> str:
         return " ".join(value.split())[:255]
 
+    #根据类型选择解析器
     @staticmethod
     def _file_connector(file_type: str) -> DocumentConnector | ImageConnector:
-        if file_type in {
+        if file_type in {#PDF 和 DOCX 走文档解析器。
             "application/pdf",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         }:
             return DocumentConnector()
-        if file_type in {"image/jpeg", "image/png"}:
+        if file_type in {"image/jpeg", "image/png"}:#JPG 和 PNG 走图片解析器OCR。
             return ImageConnector()
         raise UnsupportedFileError(f"unsupported file type: {file_type}")
